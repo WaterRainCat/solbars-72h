@@ -44,8 +44,25 @@ FLOOR_SEQS = (40, 54, 62)  # activity-floor checkpoints (>=8 trades rule)
 HIST_CAP = 240
 
 
+def _finite_float(value):
+    """Parse `value` as a finite float, or return None if malformed.
+
+    Bar fields arrive as JSON numbers or numeric strings depending on the
+    feed; a stray null / NaN / text field should drop that one bar rather
+    than crash the whole run (a crash forfeits every later decision).
+    Valid finite values pass through unchanged.
+    """
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return out if math.isfinite(out) else None
+
+
 def ema(values, n):
     """Exponential moving average of the tail of `values`."""
+    if not values:
+        return 0.0
     k = 2.0 / (n + 1)
     e = values[0]
     for v in values[1:]:
@@ -131,13 +148,22 @@ class Bot:
 
         fresh = set()
         for bar in batch.get("bars", []):
-            sym = bar["symbol"]
+            sym = bar.get("symbol")
+            if not sym:
+                continue
+            ohlc = tuple(_finite_float(bar.get(k)) for k in ("o", "h", "l", "c"))
+            # Drop malformed bars (missing/non-finite fields, non-positive
+            # close, or high below low): every ratio downstream divides by
+            # a close, so one bad print must not poison the history. Bars
+            # from a well-formed feed never trip this.
+            if (any(v is None for v in ohlc) or ohlc[3] <= 0
+                    or ohlc[1] < ohlc[2]):
+                continue
             if sym not in self.hist:
                 self.hist[sym] = []
                 if sym not in self.symbols:
                     self.symbols.append(sym)
-            self.hist[sym].append((float(bar["o"]), float(bar["h"]),
-                                   float(bar["l"]), float(bar["c"])))
+            self.hist[sym].append(ohlc)
             if len(self.hist[sym]) > HIST_CAP:
                 del self.hist[sym][:-HIST_CAP]
             fresh.add(sym)
@@ -303,7 +329,12 @@ def main():
         line = line.strip()
         if not line:
             continue
-        msg = json.loads(line)
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue  # one garbled line must not end the session
+        if not isinstance(msg, dict):
+            continue
         kind = msg.get("type")
         if kind == "hello":
             bot = Bot(msg)
